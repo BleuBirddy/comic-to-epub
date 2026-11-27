@@ -146,7 +146,7 @@ function edt(mask, w, h, sy = 1) {
   const v = new Int32Array(Math.max(w, h));
   const z = new Float64Array(Math.max(w, h) + 1);
   const out = new Float64Array(Math.max(w, h));
-  const pass = (n, get, set, scale) => {
+  const pass = (n, set, scale) => {
     let k = 0;
     v[0] = 0; z[0] = -INF; z[1] = INF;
     for (let q = 1; q < n; q++) {
@@ -168,11 +168,11 @@ function edt(mask, w, h, sy = 1) {
   };
   for (let x = 0; x < w; x++) {
     for (let y = 0; y < h; y++) f[y] = mask[y * w + x] ? 0 : INF;
-    pass(h, null, (q, val) => { d[q * w + x] = val; }, sy);
+    pass(h, (q, val) => { d[q * w + x] = val; }, sy);
   }
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) f[x] = d[y * w + x];
-    pass(w, null, (q, val) => { d[y * w + q] = val; }, 1);
+    pass(w, (q, val) => { d[y * w + q] = val; }, 1);
   }
   return d;
 }
@@ -196,7 +196,7 @@ function morphRect(mask, w, h, k, iters, erode) {
         let v = erode ? 1 : 0;
         for (let dx = -r; dx <= r; dx++) {
           const xx = x + dx;
-          const val = xx < 0 || xx >= w ? (erode ? 0 : 0) : cur[y * w + xx];
+          const val = xx < 0 || xx >= w ? 0 : cur[y * w + xx];
           if (erode ? !val : val) { v = erode ? 0 : 1; break; }
         }
         tmp[y * w + x] = v;
@@ -226,6 +226,21 @@ function percentile(arr, p) {
 }
 const median = (arr) => percentile(arr, 50);
 
+/* Typical letter height from mark heights: the median of the letter-sized marks only, so dots
+ * and quote marks in short lines don't drag it down. */
+function typicalHeight(hts) {
+  const p90 = percentile(hts, 90);
+  return median(hts.filter((v) => v >= 0.6 * p90));
+}
+
+/* 0/1 mask of label i inside the box [x, y, bw, bh] of a label image of width w. */
+function componentMask(lab, w, i, x, y, bw, bh) {
+  const comp = new Uint8Array(bw * bh);
+  for (let yy = 0; yy < bh; yy++)
+    for (let xx = 0; xx < bw; xx++) comp[yy * bw + xx] = lab[(y + yy) * w + x + xx] === i ? 1 : 0;
+  return comp;
+}
+
 /* ---------------------------------------------------------- bubble detection */
 
 function findBubbles(rgba, gray, W, H) {
@@ -247,9 +262,7 @@ function findBubbles(rgba, gray, W, H) {
       }
       if (bw < 12 || bh < 10 || bw > 0.7 * w || bh > 0.5 * h) continue;
       if ((x === 0) + (y === 0) + (x + bw === w) + (y + bh === h) >= 2) continue;
-      const comp = new Uint8Array(bw * bh);
-      for (let yy = 0; yy < bh; yy++)
-        for (let xx = 0; xx < bw; xx++) comp[yy * bw + xx] = lab[(y + yy) * w + x + xx] === i ? 1 : 0;
+      const comp = componentMask(lab, w, i, x, y, bw, bh);
       const filled = fillHoles(comp, bw, bh);
       let farea = 0, hcount = 0;
       const holes = new Uint8Array(bw * bh);
@@ -316,9 +329,7 @@ function findBubbles(rgba, gray, W, H) {
  * white paper (plus the letters) within a margin around the text. Coordinates: half scale. */
 function openRegions(lab, w, i, st, pageH) {
   const [x, y, bw, bh] = st;
-  const comp = new Uint8Array(bw * bh);
-  for (let yy = 0; yy < bh; yy++)
-    for (let xx = 0; xx < bw; xx++) comp[yy * bw + xx] = lab[(y + yy) * w + x + xx] === i ? 1 : 0;
+  const comp = componentMask(lab, w, i, x, y, bw, bh);
   const filled = fillHoles(comp, bw, bh);
   const holes = new Uint8Array(bw * bh);
   for (let k = 0; k < bw * bh; k++) holes[k] = filled[k] && !comp[k] ? 1 : 0;
@@ -395,15 +406,10 @@ function overlap(a, b) {
 function measureText(b) {
   const { n, stats } = label(b.ink, b.w, b.h, true);
   if (!n) return;
-  const hts = stats.slice(1).map((s) => s[3]);
-  const p90 = percentile(hts, 90);
-  const big = hts.filter((v) => v >= 0.6 * p90);
-  const med = median(big);
+  const med = typicalHeight(stats.slice(1).map((s) => s[3]));
   const kept = stats.slice(1).filter((s) => s[3] > 0.3 * med && s[3] < 3 * med && s[4] > 3);
   if (kept.length < 3) return;
-  const sh = kept.map((s) => s[3]);
-  const p90k = percentile(sh, 90);
-  b.letterH = median(sh.filter((v) => v >= 0.6 * p90k));
+  b.letterH = typicalHeight(kept.map((s) => s[3]));
 }
 
 /* Group lettering marks into text blocks (two joined bubbles -> two blocks). */
@@ -467,12 +473,8 @@ function clearMargin(b, blk) {
 
 /* Typical letter height within one text block (ignores dots and quote marks). */
 function blockLetterH(blk, b) {
-  const { n, stats } = label(blk.mask, b.w, b.h, true);
-  if (!n) return 0;
-  const hts = stats.slice(1).map((s) => s[3]);
-  const p90 = percentile(hts, 90);
-  const big = hts.filter((v) => v >= 0.6 * p90);
-  return big.length ? median(big) : 0;
+  const { stats } = label(blk.mask, b.w, b.h, true);
+  return typicalHeight(stats.slice(1).map((s) => s[3]));
 }
 
 /* Real bubbles have flat paper behind the letters; bright patches of art don't. */
@@ -545,7 +547,7 @@ function smoothstepInk(rgba, W, b, region, ink, grow) {
     const j = ((b.y + ((k / w) | 0)) * W + b.x + (k % w)) * 4;
     const g = rgba[j] * 0.299 + rgba[j + 1] * 0.587 + rgba[j + 2] * 0.114;
     const t = Math.min(1, Math.max(0, (bgL - g) / Math.max(bgL - 40, 1)));
-    let v = Math.min(1, Math.max(0, (t - 0.18) / 0.45));
+    const v = Math.min(1, Math.max(0, (t - 0.18) / 0.45));
     a[k] = v * v * (3 - 2 * v);
   }
   let alpha = a;
