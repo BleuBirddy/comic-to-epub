@@ -65,7 +65,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -114,7 +114,7 @@ def extract(src: Path, dest: Path) -> Path:
     return dest
 
 
-def _extract_page_image(pdfium, page, stem: Path) -> bool:
+def _extract_page_image(page, stem: Path) -> bool:
     """Comic PDFs are usually one full-page image per page. Pull that image out as stored
     (same pixels, no re-rendering or resampling) when the page is nothing but that image."""
     import pypdfium2.raw as pdfraw
@@ -153,7 +153,7 @@ def render_pdf(src: Path, dest: Path, dpi: int) -> dict:
         n = len(pdf)
         for i in range(n):
             page = pdf[i]
-            if not _extract_page_image(pdfium, page, dest / f"{i + 1:05d}"):
+            if not _extract_page_image(page, dest / f"{i + 1:05d}"):
                 img = page.render(scale=dpi / 72).to_pil()
                 img.save(dest / f"{i + 1:05d}.png")
             print(f"\r  {src.name}: rendering PDF page {i + 1}/{n}", end="", flush=True)
@@ -203,16 +203,12 @@ class Bubble:
     interior: np.ndarray          # bool mask (h, w): inside the bubble outline
     ink: np.ndarray               # bool mask (h, w): lettering marks
     bg: tuple                     # median background colour (RGB)
-    text_box: tuple = (0, 0, 0, 0)  # x0, y0, x1, y1 of the lettering, bubble-local
     letter_h: float = 0.0         # median letter height in px
     lines: int = 0
-    text: str = ""
-    conf: float = 0.0
-    meta: dict = field(default_factory=dict)
 
 
 def _letter_stats(holes: np.ndarray):
-    n, lab, st, _ = cv2.connectedComponentsWithStats(holes.astype(np.uint8), connectivity=8)
+    n, _, st, _ = cv2.connectedComponentsWithStats(holes.astype(np.uint8), connectivity=8)
     return n - 1, st[1:]
 
 
@@ -229,7 +225,7 @@ def find_bubbles(rgb: np.ndarray, scale: float = 0.5) -> list[Bubble]:
         bright = (small > thr).astype(np.uint8)
         n, lab, st, _ = cv2.connectedComponentsWithStats(bright, connectivity=4)
         for i in range(1, n):
-            x, y, bw, bh, area = st[i]
+            x, y, bw, bh, _ = st[i]
             if bw < 12 or bh < 10 or bw > 0.7 * w or bh > 0.5 * h:
                 continue
             comp = (lab[y:y + bh, x:x + bw] == i).astype(np.uint8)
@@ -250,10 +246,8 @@ def find_bubbles(rgb: np.ndarray, scale: float = 0.5) -> list[Bubble]:
             nh, hst = _letter_stats(holes)
             if nh < 5:
                 continue
-            hh = hst[:, 3]
-            hw = hst[:, 2]
             # letters: many small marks of similar height
-            small_marks = (hh < 0.35 * bh) & (hw < 0.5 * bw)
+            small_marks = (hst[:, 3] < 0.35 * bh) & (hst[:, 2] < 0.5 * bw)
             if small_marks.sum() < 5 or np.median(hst[:, 4]) > 0.02 * farea:
                 continue
             # touching 2+ page edges = background, not a bubble
@@ -267,14 +261,15 @@ def find_bubbles(rgb: np.ndarray, scale: float = 0.5) -> list[Bubble]:
     inv = 1 / scale
     for (x, y, bw, bh), filled in found:
         X, Y = int(x * inv), int(y * inv)
-        Wd, Hd = min(W - X, int(np.ceil(bw * inv))), min(H - Y, int(np.ceil(bh * inv)))
-        interior = cv2.resize(filled.astype(np.uint8), (Wd, Hd), interpolation=cv2.INTER_NEAREST).astype(bool)
+        Wd = min(W - X, int(np.ceil(bw * inv)))
+        Hd = min(H - Y, int(np.ceil(bh * inv)))
+        interior = cv2.resize(filled.astype(np.uint8), (Wd, Hd), interpolation=cv2.INTER_NEAREST)
         # shrink a little so the outline is never treated as interior
-        interior = cv2.erode(interior.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2).astype(bool)
-        crop = rgb[Y:Y + Hd, X:X + Wd]
-        g = gray_full[Y:Y + Hd, X:X + Wd]
+        interior = cv2.erode(interior, np.ones((3, 3), np.uint8), iterations=2).astype(bool)
         if not interior.any():
             continue
+        crop = rgb[Y:Y + Hd, X:X + Wd]
+        g = gray_full[Y:Y + Hd, X:X + Wd]
         bgsel = interior & (g >= np.percentile(g[interior], 60))
         bg = tuple(int(v) for v in np.median(crop[bgsel], axis=0))
         bg_l = float(np.median(g[bgsel]))
@@ -287,28 +282,24 @@ def find_bubbles(rgb: np.ndarray, scale: float = 0.5) -> list[Bubble]:
 
 
 def _measure_text(b: Bubble):
-    n, lab, st, _ = cv2.connectedComponentsWithStats(b.ink.astype(np.uint8), connectivity=8)
+    n, _, st, _ = cv2.connectedComponentsWithStats(b.ink.astype(np.uint8), connectivity=8)
     if n <= 1:
         return
     st = st[1:]
-    # ignore marks that are huge (tail/outline remnants) or tiny specks
     hts = st[:, 3]
     # letter height from letter-sized marks only: in short lines ("SIR...") dots and quote
     # marks would otherwise drag a plain median down
-    big = hts[hts >= 0.6 * np.percentile(hts, 90)] if len(hts) else hts
-    med = np.median(big) if len(big) else 0
+    med = np.median(hts[hts >= 0.6 * np.percentile(hts, 90)])
+    # ignore marks that are huge (tail/outline remnants) or tiny specks
     keep = (hts > 0.3 * med) & (hts < 3 * med) & (st[:, 4] > 3)
     if keep.sum() < 3:
         return
     s = st[keep]
-    x0, y0 = s[:, 0].min(), s[:, 1].min()
-    x1, y1 = (s[:, 0] + s[:, 2]).max(), (s[:, 1] + s[:, 3]).max()
-    b.text_box = (int(x0), int(y0), int(x1), int(y1))
     sh = s[:, 3]
     b.letter_h = float(np.median(sh[sh >= 0.6 * np.percentile(sh, 90)]))
     # count lines by projecting mark centres
     rows = np.zeros(b.h, bool)
-    for x, y, w, h, a in s:
+    for _, y, _, h, _ in s:
         rows[y + h // 4: y + h - h // 4] = True
     b.lines = int(np.sum(np.diff(np.concatenate([[0], rows.astype(int)])) == 1))
 
@@ -336,14 +327,14 @@ def text_blocks(b: Bubble) -> list[dict]:
     keep[1:] = (hts[1:] > 0.25 * b.letter_h) & (hts[1:] < 2.5 * b.letter_h) & (st[1:, 4] > 2)
     marks = keep[lab]
     # small punctuation/dots near letters still belong: keep tiny marks within the text area
-    tiny = (~keep[lab]) & (lab > 0) & (hts[lab] <= 0.25 * b.letter_h)
+    tiny = (~marks) & (lab > 0) & (hts[lab] <= 0.25 * b.letter_h)
     # (a full stop can sit ~half a letter away from the word it ends)
     kt = max(3, int(b.letter_h * 1.3))
     grown = cv2.dilate(marks.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
     marks |= tiny & grown.astype(bool)
     k = max(3, int(b.letter_h * 0.9))
     grown = cv2.dilate(marks.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, int(k * 1.4))))
-    gn, glab, gst, _ = cv2.connectedComponentsWithStats(grown, connectivity=8)
+    gn, glab, _, _ = cv2.connectedComponentsWithStats(grown, connectivity=8)
     blocks = []
     for i in range(1, gn):
         m = marks & (glab == i)
@@ -602,7 +593,7 @@ def _smoothstep_ink(crop_rgb, region, bg, ink, grow: int = 0):
 
 def process(rgb: np.ndarray, reletter=True, fonts=None, min_conf=MIN_CONF, log=None):
     """Return (new_rgb, stats). Only lettering regions are touched."""
-    H, W = rgb.shape[:2]
+    H = rgb.shape[0]
     out = rgb.copy()
     stats = {"bubbles": 0, "relettered": 0, "cleaned": 0, "skipped": 0}
     fonts = fonts or {"regular": find_font("regular"), "emph": find_font("emph")}
@@ -611,8 +602,6 @@ def process(rgb: np.ndarray, reletter=True, fonts=None, min_conf=MIN_CONF, log=N
         if not (lh_min <= b.letter_h <= lh_max):
             continue
         bg_l = float(np.dot(b.bg, [0.299, 0.587, 0.114]))
-        if bg_l < 160:
-            continue
         # only neutral, near-white paper counts: tan skin, sky or coloured art with fine
         # lines (wrinkles, hair) can look like lettering, and the art must never be touched
         if bg_l < WHITE_BG or max(b.bg) - min(b.bg) >= 40:
@@ -631,11 +620,10 @@ def process(rgb: np.ndarray, reletter=True, fonts=None, min_conf=MIN_CONF, log=N
             owner = np.argmin(np.stack(dists), axis=0)
         else:
             owner = np.zeros(b.interior.shape, int)
-        plain = bg_l >= WHITE_BG and max(b.bg) - min(b.bg) < 40
         for k, blk in enumerate(blocks):
             region = b.interior & (owner == k)
             done = False
-            if reletter and plain and fonts["regular"]:
+            if reletter and fonts["regular"]:
                 got = read_block(b, blk, gray0, min_conf)
                 if got:
                     text, words = got
@@ -982,12 +970,13 @@ def process_page(args):
         parts = [right, left] if rtl else [left, right]
     out = []
     for p in parts:
-        texts, stats = [], {}
+        texts, stats, changed = [], {}, False
         if lettering != "off":
             arr, stats = process(np.array(p), reletter=(lettering == "reletter"), fonts=fonts,
                                  min_conf=min_conf, log=texts)
-            p = Image.fromarray(arr) if stats.get("relettered") or stats.get("cleaned") else p
-        changed = bool(stats.get("relettered") or stats.get("cleaned"))
+            changed = bool(stats["relettered"] or stats["cleaned"])
+            if changed:
+                p = Image.fromarray(arr)
         if max_h and p.height > max_h:
             p = p.resize((round(p.width * max_h / p.height), max_h), Image.LANCZOS)
             changed = True
@@ -1111,12 +1100,13 @@ def write_epub(pages: list[bytes], cover: bytes, out: Path, meta: dict, rtl: boo
         z.writestr("OEBPS/images/cover.jpg", cover, compress_type=zipfile.ZIP_STORED)
         for i, (data, (w, h)) in enumerate(zip(pages, sizes)):
             num = f"{i + 1:0{digits}d}"
+            alt = e(alts[i]) if alts and alts[i] else f"Page {i + 1}"
             page = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head><title>{title} - {i + 1}</title><meta name="viewport" content="width={w}, height={h}"/>
 <link rel="stylesheet" type="text/css" href="../style.css"/></head>
-<body><div class="page"><img src="../images/{num}.jpg" alt="{e(alts[i]) if alts and alts[i] else f'Page {i + 1}'}" width="{w}" height="{h}"/></div></body>
+<body><div class="page"><img src="../images/{num}.jpg" alt="{alt}" width="{w}" height="{h}"/></div></body>
 </html>
 """
             z.writestr(f"OEBPS/pages/{num}.xhtml", page, compress_type=dz)
@@ -1245,7 +1235,7 @@ def main():
     ap.add_argument("--lettering", choices=["reletter", "clean", "off"], default="reletter",
                     help="reletter = OCR + redraw text in a clean font (default); clean = sharpen the "
                          "existing lettering in place; off = plain format conversion")
-    ap.add_argument("--min-confidence", type=float, default=80.0,
+    ap.add_argument("--min-confidence", type=float, default=MIN_CONF,
                     help="OCR confidence (0-100) needed to re-letter a bubble; below it the bubble is "
                          "only cleaned (default 80)")
     ap.add_argument("--font", help="font file for re-lettering (default: Comic Neue Bold)")
