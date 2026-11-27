@@ -166,7 +166,9 @@ async function buildEpub(pages, meta, rtl) {
     manifest.push(`<item id="p${num(i)}" href="pages/${num(i)}.xhtml" media-type="application/xhtml+xml"/>`);
     spine.push(`<itemref idref="p${num(i)}"/>`);
   });
-  for (const i of [0, ...Array.from({ length: Math.max(0, Math.ceil((n - 10) / 10)) }, (_, k) => 10 * (k + 1))].filter((i) => i < n)) {
+  const tocPages = [0]; // short TOC: start + every 10th page
+  for (let i = 10; i < n; i += 10) tocPages.push(i);
+  for (const i of tocPages) {
     const label = i === 0 ? "Start" : `Page ${i + 1}`;
     nav.push(`<li><a href="pages/${num(i)}.xhtml">${label}</a></li>`);
     ncx.push(`<navPoint id="n${num(i)}" playOrder="${ncx.length + 1}"><navLabel><text>${label}</text></navLabel><content src="pages/${num(i)}.xhtml"/></navPoint>`);
